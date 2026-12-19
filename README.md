@@ -22,4 +22,4 @@ EmuELEC 只负责安装此包和 Ports 菜单/控制器/会话集成。
 硬件要求为 MV200、AArch64 vendor glibc 2.22、Mali fbdev/GLES2。
 不能仅凭 AArch64 就将其他 libc/sysroot 的二进制混用。
 
-运行与游戏数据路径见 [EmuELEC 集成说明](../emuelec-for-hi3798/docs/GTA.md)。独立包启动器接受游戏数据目录作为首个参数；不含个人游戏数据。
+运行与游戏数据路径见 [EmuELEC 集成说明](https://github.com/wes-lin/emuelec-for-hi3798/blob/main/docs/GTA.md)。独立包启动器接受游戏数据目录作为首个参数；不含个人游戏数据。
