@@ -1,0 +1,512 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5b16901..803bc82 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -166,7 +166,11 @@ if(LIBRW_PLATFORM_GL3)
+ 
+     set(OpenGL_GL_PREFERENCE GLVND)
+     find_package(OpenGL)
+-    if(TARGET OpenGL::OpenGL)
++    if(HISTB_MALI_LIBRARY)
++        get_filename_component(mali_dir "${HISTB_MALI_LIBRARY}" DIRECTORY)
++        target_link_directories(librw PUBLIC "${mali_dir}")
++        target_link_libraries(librw PUBLIC Mali)
++    elseif(TARGET OpenGL::OpenGL)
+         target_link_libraries(librw
+             PRIVATE
+                 OpenGL::OpenGL
+diff --git a/src/gl/gl3device.cpp b/src/gl/gl3device.cpp
+index 569dfad..4af7c40 100644
+--- a/src/gl/gl3device.cpp
++++ b/src/gl/gl3device.cpp
+@@ -420,10 +420,10 @@ setDepthWrite(bool32 enable)
+ 	enable = enable ? GL_TRUE : GL_FALSE;
+ 	if(rwStateCache.zwrite != enable){
+ 		rwStateCache.zwrite = enable;
+-		if(enable && !rwStateCache.ztest){
+-			// Have to switch on ztest so writing can work
+-			setGlRenderState(RWGL_DEPTHTEST, true);
+-			setGlRenderState(RWGL_DEPTHFUNC, GL_ALWAYS);
++		if(!rwStateCache.ztest){
++			// Enable the test only when GL_ALWAYS is needed for depth writes.
++			setGlRenderState(RWGL_DEPTHTEST, enable);
++			setGlRenderState(RWGL_DEPTHFUNC, enable ? GL_ALWAYS : GL_LEQUAL);
+ 		}
+ 		setGlRenderState(RWGL_DEPTHMASK, rwStateCache.zwrite);
+ 	}
+@@ -491,11 +491,133 @@ bindTexture(uint32 texid)
+ 	return prev;
+ }
+ 
++#ifdef HISTB_MALI_GLES2
++static GLuint presentFbo, presentColor, presentDepth, presentProgram, presentVbo;
++static void (*discardPresentBuffers)(GLenum, GLsizei, const GLenum *);
++
++static GLuint
++makePresentShader(GLenum type, const char *source)
++{
++	GLuint shader = glCreateShader(type);
++	glShaderSource(shader, 1, &source, nil);
++	glCompileShader(shader);
++	GLint ok;
++	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++	if(ok)
++		return shader;
++	char log[512];
++	glGetShaderInfoLog(shader, sizeof log, nil, log);
++	fprintf(stderr, "reVC upscale shader: %s\n", log);
++	glDeleteShader(shader);
++	return 0;
++}
++
++static bool
++init720Present(void)
++{
++	if(!getenv("HISTB_REVC_FULLSCREEN_720"))
++		return true;
++	GLuint vert = makePresentShader(GL_VERTEX_SHADER,
++		"attribute vec2 pos; varying vec2 uv; void main(){"
++		"uv=pos*0.5+0.5; gl_Position=vec4(pos,0.0,1.0);}");
++	GLuint frag = makePresentShader(GL_FRAGMENT_SHADER,
++		"precision mediump float; varying vec2 uv; uniform sampler2D image;"
++		"void main(){gl_FragColor=vec4(texture2D(image,uv).rgb,1.0);}");
++	if(!vert || !frag)
++		return false;
++	presentProgram = glCreateProgram();
++	glAttachShader(presentProgram, vert);
++	glAttachShader(presentProgram, frag);
++	glBindAttribLocation(presentProgram, 0, "pos");
++	glLinkProgram(presentProgram);
++	glDeleteShader(vert);
++	glDeleteShader(frag);
++	GLint linked;
++	glGetProgramiv(presentProgram, GL_LINK_STATUS, &linked);
++	if(!linked)
++		return false;
++
++	const GLfloat quad[] = {-1,-1, 3,-1, -1,3};
++	glGenBuffers(1, &presentVbo);
++	glBindBuffer(GL_ARRAY_BUFFER, presentVbo);
++	glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
++	glGenTextures(1, &presentColor);
++	glBindTexture(GL_TEXTURE_2D, presentColor);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 960, 540, 0, GL_RGBA, GL_UNSIGNED_BYTE, nil);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	glGenRenderbuffers(1, &presentDepth);
++	glBindRenderbuffer(GL_RENDERBUFFER, presentDepth);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 960, 540);
++	glGenFramebuffers(1, &presentFbo);
++	glBindFramebuffer(GL_FRAMEBUFFER, presentFbo);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentColor, 0);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, presentDepth);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, presentDepth);
++	discardPresentBuffers = nil;
++	if(SDL_GL_ExtensionSupported("GL_EXT_discard_framebuffer"))
++		discardPresentBuffers = reinterpret_cast<decltype(discardPresentBuffers)>(
++			SDL_GL_GetProcAddress("glDiscardFramebufferEXT"));
++	GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++	printf("reVC upscale depth discard: %s\n", discardPresentBuffers ? "enabled" : "unavailable");
++	printf("reVC upscale: 960x540 -> 1920x1080, framebuffer status %#x\n", status);
++	return status == GL_FRAMEBUFFER_COMPLETE;
++}
++
++static void
++present720(void)
++{
++	GLint framebuffer, viewport[4], program, buffer, active, texture, attribEnabled;
++	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
++	glGetIntegerv(GL_VIEWPORT, viewport);
++	glGetIntegerv(GL_CURRENT_PROGRAM, &program);
++	glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &buffer);
++	glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
++	glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attribEnabled);
++	const GLenum capabilities[] = {GL_BLEND, GL_CULL_FACE, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_SCISSOR_TEST};
++	GLboolean enabled[sizeof capabilities / sizeof *capabilities];
++	for(unsigned i = 0; i < sizeof capabilities / sizeof *capabilities; i++){
++		enabled[i] = glIsEnabled(capabilities[i]);
++		if(enabled[i]) glDisable(capabilities[i]);
++	}
++	if(discardPresentBuffers && GLuint(framebuffer) == presentFbo){
++		const GLenum depthOnly[] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
++		discardPresentBuffers(GL_FRAMEBUFFER, 2, depthOnly);
++	}
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	glViewport(0,0,1920,1080);
++	glUseProgram(presentProgram);
++	glActiveTexture(GL_TEXTURE0);
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
++	glBindTexture(GL_TEXTURE_2D, presentColor);
++	glBindBuffer(GL_ARRAY_BUFFER, presentVbo);
++	glEnableVertexAttribArray(0);
++	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nil);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++	SDL_GL_SwapWindow(glGlobals.window);
++	if(!attribEnabled) glDisableVertexAttribArray(0);
++	glBindBuffer(GL_ARRAY_BUFFER, buffer);
++	glBindTexture(GL_TEXTURE_2D, texture);
++	glActiveTexture(active);
++	glUseProgram(program);
++	for(unsigned i = 0; i < sizeof capabilities / sizeof *capabilities; i++)
++		if(enabled[i]) glEnable(capabilities[i]);
++	glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
++	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++}
++#endif
++
+ void
+ bindFramebuffer(uint32 fbo)
+ {
+ 	if(currentFramebuffer != fbo){
++#ifdef HISTB_MALI_GLES2
++		glBindFramebuffer(GL_FRAMEBUFFER, fbo ? fbo : presentFbo);
++#else
+ 		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++#endif
+ 		currentFramebuffer = fbo;
+ 	}
+ }
+@@ -526,7 +648,7 @@ setFilterMode(uint32 stage, int32 filter, int32 maxAniso = 1)
+ 			Gl3Raster *natras = PLUGINOFFSET(Gl3Raster, rwStateCache.texstage[stage].raster, nativeRasterOffset);
+ 			if(natras->filterMode != filter){
+ 				setActiveTexture(stage);
+-				if(natras->autogenMipmap || natras->numLevels > 1){
++				if(natras->autogenMipmap || ((!gl3Caps.gles || gl3Caps.glversion >= 30) && natras->numLevels > 1)){
+ 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterConvMap_MIP[filter]);
+ 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filterConvMap_NoMIP[filter]);
+ 				}else{
+@@ -627,7 +749,7 @@ setRasterStage(uint32 stage, Raster *raster)
+ 			uint32 addrU = rwStateCache.texstage[stage].addressingU;
+ 			uint32 addrV = rwStateCache.texstage[stage].addressingV;
+ 			if(natras->filterMode != filter){
+-				if(natras->autogenMipmap || natras->numLevels > 1){
++				if(natras->autogenMipmap || ((!gl3Caps.gles || gl3Caps.glversion >= 30) && natras->numLevels > 1)){
+ 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterConvMap_MIP[filter]);
+ 					glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filterConvMap_NoMIP[filter]);
+ 				}else{
+@@ -1408,10 +1530,15 @@ showRaster(Raster *raster, uint32 flags)
+ //		raster->width, raster->height);
+ 
+ #ifdef LIBRW_SDL2
+-	if(flags & Raster::FLIPWAITVSYNCH)
+-		SDL_GL_SetSwapInterval(1);
+-	else
+-		SDL_GL_SetSwapInterval(0);
++#ifndef HISTB_MALI_GLES2
++	SDL_GL_SetSwapInterval((flags & Raster::FLIPWAITVSYNCH) ? 1 : 0);
++#endif
++#ifdef HISTB_MALI_GLES2
++	if(presentFbo){
++		present720();
++		return;
++	}
++#endif
+ 	SDL_GL_SwapWindow(glGlobals.window);
+ #else
+ 	if(flags & Raster::FLIPWAITVSYNCH)
+@@ -1536,7 +1663,9 @@ static struct {
+ 	{ SDL_GL_CONTEXT_PROFILE_CORE, 3, 3 },
+ 	{ SDL_GL_CONTEXT_PROFILE_CORE, 2, 1 },
+ #endif
++#ifndef HISTB_MALI_GLES2
+ 	{ SDL_GL_CONTEXT_PROFILE_ES, 3, 2 },
++#endif
+ 	{ SDL_GL_CONTEXT_PROFILE_ES, 2, 0 },
+ 	{ 0, 0, 0 },
+ };
+@@ -1590,6 +1719,9 @@ startSDL2(void)
+ 
+ 	glGlobals.window = win;
+ 	glGlobals.glcontext = ctx;
++#ifdef HISTB_MALI_GLES2
++	SDL_GL_SetSwapInterval(0);
++#endif
+ 	*glGlobals.pWindow = win;
+ 	glGlobals.presentWidth = 0;
+ 	glGlobals.presentHeight = 0;
+@@ -1793,7 +1925,9 @@ initOpenGL(void)
+ 	gl3Caps.dxtSupported = !!GLAD_GL_EXT_texture_compression_s3tc;
+ 	gl3Caps.astcSupported = !!GLAD_GL_KHR_texture_compression_astc_ldr;
+ 
+-	glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &gl3Caps.maxAnisotropy);
++	gl3Caps.maxAnisotropy = 1.0f;
++	if(GLAD_GL_EXT_texture_filter_anisotropic)
++		glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &gl3Caps.maxAnisotropy);
+ 
+ 	if(gl3Caps.gles){
+ 		if(gl3Caps.glversion >= 30)
+@@ -1845,7 +1979,7 @@ initOpenGL(void)
+ 
+ 	resetRenderState();
+ 
+-	glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAnisotropy);
++	maxAnisotropy = gl3Caps.maxAnisotropy;
+ 
+ 	if(gl3Caps.glversion >= 30){
+ 		glGenVertexArrays(1, &vao);
+@@ -1894,6 +2028,9 @@ initOpenGL(void)
+ 
+ 	openIm2D();
+ 	openIm3D();
++#ifdef HISTB_MALI_GLES2
++	if(!init720Present()) return 0;
++#endif
+ 
+ 	return 1;
+ }
+@@ -1901,6 +2038,16 @@ initOpenGL(void)
+ static int
+ termOpenGL(void)
+ {
++#ifdef HISTB_MALI_GLES2
++	if(presentFbo){
++		glDeleteFramebuffers(1, &presentFbo);
++		glDeleteRenderbuffers(1, &presentDepth);
++		glDeleteTextures(1, &presentColor);
++		glDeleteProgram(presentProgram);
++		glDeleteBuffers(1, &presentVbo);
++		presentFbo = 0;
++	}
++#endif
+ 	closeIm3D();
+ 	closeIm2D();
+ 
+diff --git a/src/gl/gl3raster.cpp b/src/gl/gl3raster.cpp
+index b7c3941..a745156 100644
+--- a/src/gl/gl3raster.cpp
++++ b/src/gl/gl3raster.cpp
+@@ -104,6 +104,10 @@ rasterCreateTexture(Raster *raster)
+ 		natras->bpp = 4;
+ 	}
+ 
++	// ES 2.0 requires the texture internal format to match the pixel format.
++	if(gl3Caps.gles && gl3Caps.glversion < 30)
++		natras->internalFormat = natras->format;
++
+ 	raster->stride = raster->width*natras->bpp;
+ 
+ 	if(raster->format & Raster::MIPMAP){
+@@ -126,7 +130,8 @@ rasterCreateTexture(Raster *raster)
+ 	             raster->width, raster->height,
+ 	             0, natras->format, natras->type, nil);
+ 	// TODO: allocate other levels...probably
+-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, natras->numLevels-1);
++	if(!gl3Caps.gles || gl3Caps.glversion >= 30)
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, natras->numLevels-1);
+ 	natras->filterMode = 0;
+ 	natras->addressU = 0;
+ 	natras->addressV = 0;
+@@ -180,6 +185,10 @@ rasterCreateCameraTexture(Raster *raster)
+ //		natras->bpp = 4;
+ 	}
+ 
++	// ES 2.0 requires the texture internal format to match the pixel format.
++	if(gl3Caps.gles && gl3Caps.glversion < 30)
++		natras->internalFormat = natras->format;
++
+ 	raster->stride = raster->width*natras->bpp;
+ 
+ 	natras->autogenMipmap = (raster->format & (Raster::MIPMAP|Raster::AUTOMIPMAP)) == (Raster::MIPMAP|Raster::AUTOMIPMAP);
+@@ -323,7 +332,8 @@ allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
+ 	             raster->width, raster->height,
+ 	             0, natras->format, natras->type, nil);
+ 	// TODO: allocate other levels...probably
+-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, natras->numLevels-1);
++	if(!gl3Caps.gles || gl3Caps.glversion >= 30)
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, natras->numLevels-1);
+ 	natras->filterMode = 0;
+ 	natras->addressU = 0;
+ 	natras->addressV = 0;
+diff --git a/src/gl/gl3skin.cpp b/src/gl/gl3skin.cpp
+index 6b69bbd..419546b 100644
+--- a/src/gl/gl3skin.cpp
++++ b/src/gl/gl3skin.cpp
+@@ -26,7 +26,7 @@ namespace gl3 {
+ 
+ static Shader *skinShader, *skinShader_noAT;
+ static Shader *skinShader_fullLight, *skinShader_fullLight_noAT;
+-static int32 u_boneMatrices;
++static int32 u_boneRows;
+ 
+ void
+ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
+@@ -245,7 +245,25 @@ uploadSkinMatrices(Atomic *a)
+ 			m++;
+ 		}
+ 	}
+-	setUniform(u_boneMatrices, skinMatrices);
++	// Pack each affine matrix as three rows and omit its constant bottom row.
++	float rows[64][3][4] = {};
++	const Matrix *matrices = (const Matrix*)skinMatrices;
++	for(i = 0; i < skin->numBones; i++){
++		const Matrix &bone = matrices[i];
++		rows[i][0][0] = bone.right.x;
++		rows[i][0][1] = bone.up.x;
++		rows[i][0][2] = bone.at.x;
++		rows[i][0][3] = bone.pos.x;
++		rows[i][1][0] = bone.right.y;
++		rows[i][1][1] = bone.up.y;
++		rows[i][1][2] = bone.at.y;
++		rows[i][1][3] = bone.pos.y;
++		rows[i][2][0] = bone.right.z;
++		rows[i][2][1] = bone.up.z;
++		rows[i][2][2] = bone.at.z;
++		rows[i][2][3] = bone.pos.z;
++	}
++	setUniform(u_boneRows, &rows[0][0][0]);
+ }
+ 
+ void
+@@ -337,7 +355,7 @@ skinClose(void *o, int32, int32)
+ void
+ initSkin(void)
+ {
+-	u_boneMatrices = registerUniform("u_boneMatrices", UNIFORM_MAT4, 64);
++	u_boneRows = registerUniform("u_boneRows", UNIFORM_VEC4, 64*3);
+ 
+ 	Driver::registerPlugin(PLATFORM_GL3, 0, ID_SKIN,
+ 	                       skinOpen, skinClose);
+diff --git a/src/gl/shaders/header.vert b/src/gl/shaders/header.vert
+index bb9881f..8cf8963 100644
+--- a/src/gl/shaders/header.vert
++++ b/src/gl/shaders/header.vert
+@@ -124,5 +124,6 @@ vec3 DoDynamicLight(vec3 V, vec3 N)
+ 
+ float DoFog(float w)
+ {
++	if (u_fogDisable > 0.5) return 1.0;
+ 	return clamp((w - u_fogEnd)*u_fogRange, u_fogDisable, 1.0);
+ }
+diff --git a/src/gl/shaders/header_vs.inc b/src/gl/shaders/header_vs.inc
+index ffa4683..4c83391 100644
+--- a/src/gl/shaders/header_vs.inc
++++ b/src/gl/shaders/header_vs.inc
+@@ -125,6 +125,7 @@ const char *header_vert_src =
+ 
+ "float DoFog(float w)\n"
+ "{\n"
++"	if (u_fogDisable > 0.5) return 1.0;\n"
+ "	return clamp((w - u_fogEnd)*u_fogRange, u_fogDisable, 1.0);\n"
+ "}\n"
+ ;
+diff --git a/src/gl/shaders/im2d.vert b/src/gl/shaders/im2d.vert
+index cdb9da8..59a7cd2 100644
+--- a/src/gl/shaders/im2d.vert
++++ b/src/gl/shaders/im2d.vert
+@@ -12,6 +12,7 @@ main(void)
+ 	gl_Position = in_pos;
+ 	gl_Position.xy = gl_Position.xy * u_xform.xy + u_xform.zw;
+ 	v_fog = DoFog(gl_Position.w);
++	gl_Position.z = clamp(gl_Position.z, -0.9999, 0.9999);
+ 	gl_Position.xyz *= gl_Position.w;
+ 	v_color = in_color;
+ 	v_tex0 = in_tex0;
+diff --git a/src/gl/shaders/im2d_gl.inc b/src/gl/shaders/im2d_gl.inc
+index 4e1d631..4ad0883 100644
+--- a/src/gl/shaders/im2d_gl.inc
++++ b/src/gl/shaders/im2d_gl.inc
+@@ -13,6 +13,7 @@ const char *im2d_vert_src =
+ "	gl_Position = in_pos;\n"
+ "	gl_Position.xy = gl_Position.xy * u_xform.xy + u_xform.zw;\n"
+ "	v_fog = DoFog(gl_Position.w);\n"
++"	gl_Position.z = clamp(gl_Position.z, -0.9999, 0.9999);\n"
+ "	gl_Position.xyz *= gl_Position.w;\n"
+ "	v_color = in_color;\n"
+ "	v_tex0 = in_tex0;\n"
+diff --git a/src/gl/shaders/skin.vert b/src/gl/shaders/skin.vert
+index 7408542..a3714f4 100644
+--- a/src/gl/shaders/skin.vert
++++ b/src/gl/shaders/skin.vert
+@@ -1,4 +1,4 @@
+-uniform mat4 u_boneMatrices[64];
++uniform vec4 u_boneRows[192];
+ 
+ VSIN(ATTRIB_POS)	vec3 in_pos;
+ 
+@@ -12,8 +12,13 @@ main(void)
+ 	vec3 SkinVertex = vec3(0.0, 0.0, 0.0);
+ 	vec3 SkinNormal = vec3(0.0, 0.0, 0.0);
+ 	for(int i = 0; i < 4; i++){
+-		SkinVertex += (u_boneMatrices[int(in_indices[i])] * vec4(in_pos, 1.0)).xyz * in_weights[i];
+-		SkinNormal += (mat3(u_boneMatrices[int(in_indices[i])]) * in_normal) * in_weights[i];
++		int row = int(in_indices[i]) * 3;
++		vec4 x = u_boneRows[row];
++		vec4 y = u_boneRows[row + 1];
++		vec4 z = u_boneRows[row + 2];
++		vec4 position = vec4(in_pos, 1.0);
++		SkinVertex += vec3(dot(x, position), dot(y, position), dot(z, position)) * in_weights[i];
++		SkinNormal += vec3(dot(x.xyz, in_normal), dot(y.xyz, in_normal), dot(z.xyz, in_normal)) * in_weights[i];
+ 	}
+ 
+ 	vec4 Vertex = u_world * vec4(SkinVertex, 1.0);
+diff --git a/src/gl/shaders/skin_gl.inc b/src/gl/shaders/skin_gl.inc
+index 7d1268e..5abbf3b 100644
+--- a/src/gl/shaders/skin_gl.inc
++++ b/src/gl/shaders/skin_gl.inc
+@@ -1,34 +1,39 @@
+ const char *skin_vert_src =
+-"uniform mat4 u_boneMatrices[64];\n"
+-
+-"VSIN(ATTRIB_POS)	vec3 in_pos;\n"
+-
++"uniform vec4 u_boneRows[192];\n"
++"\n"
++"VSIN(ATTRIB_POS)\tvec3 in_pos;\n"
++"\n"
+ "VSOUT vec4 v_color;\n"
+ "VSOUT vec2 v_tex0;\n"
+ "VSOUT float v_fog;\n"
+-
++"\n"
+ "void\n"
+ "main(void)\n"
+ "{\n"
+-"	vec3 SkinVertex = vec3(0.0, 0.0, 0.0);\n"
+-"	vec3 SkinNormal = vec3(0.0, 0.0, 0.0);\n"
+-"	for(int i = 0; i < 4; i++){\n"
+-"		SkinVertex += (u_boneMatrices[int(in_indices[i])] * vec4(in_pos, 1.0)).xyz * in_weights[i];\n"
+-"		SkinNormal += (mat3(u_boneMatrices[int(in_indices[i])]) * in_normal) * in_weights[i];\n"
+-"	}\n"
+-
+-"	vec4 Vertex = u_world * vec4(SkinVertex, 1.0);\n"
+-"	gl_Position = u_proj * u_view * Vertex;\n"
+-"	vec3 Normal = mat3(u_world) * SkinNormal;\n"
+-
+-"	v_tex0 = in_tex0;\n"
+-
+-"	v_color = in_color;\n"
+-"	v_color.rgb += u_ambLight.rgb*surfAmbient;\n"
+-"	v_color.rgb += DoDynamicLight(Vertex.xyz, Normal)*surfDiffuse;\n"
+-"	v_color = clamp(v_color, 0.0, 1.0);\n"
+-"	v_color *= u_matColor;\n"
+-
+-"	v_fog = DoFog(gl_Position.z);\n"
++"\tvec3 SkinVertex = vec3(0.0, 0.0, 0.0);\n"
++"\tvec3 SkinNormal = vec3(0.0, 0.0, 0.0);\n"
++"\tfor(int i = 0; i < 4; i++){\n"
++"\t\tint row = int(in_indices[i]) * 3;\n"
++"\t\tvec4 x = u_boneRows[row];\n"
++"\t\tvec4 y = u_boneRows[row + 1];\n"
++"\t\tvec4 z = u_boneRows[row + 2];\n"
++"\t\tvec4 position = vec4(in_pos, 1.0);\n"
++"\t\tSkinVertex += vec3(dot(x, position), dot(y, position), dot(z, position)) * in_weights[i];\n"
++"\t\tSkinNormal += vec3(dot(x.xyz, in_normal), dot(y.xyz, in_normal), dot(z.xyz, in_normal)) * in_weights[i];\n"
++"\t}\n"
++"\n"
++"\tvec4 Vertex = u_world * vec4(SkinVertex, 1.0);\n"
++"\tgl_Position = u_proj * u_view * Vertex;\n"
++"\tvec3 Normal = mat3(u_world) * SkinNormal;\n"
++"\n"
++"\tv_tex0 = in_tex0;\n"
++"\n"
++"\tv_color = in_color;\n"
++"\tv_color.rgb += u_ambLight.rgb*surfAmbient;\n"
++"\tv_color.rgb += DoDynamicLight(Vertex.xyz, Normal)*surfDiffuse;\n"
++"\tv_color = clamp(v_color, 0.0, 1.0);\n"
++"\tv_color *= u_matColor;\n"
++"\n"
++"\tv_fog = DoFog(gl_Position.z);\n"
+ "}\n"
+ ;

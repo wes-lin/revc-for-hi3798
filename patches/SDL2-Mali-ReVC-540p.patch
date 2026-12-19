@@ -1,0 +1,24 @@
+--- a/src/video/mali-fbdev/SDL_malivideo.c
++++ b/src/video/mali-fbdev/SDL_malivideo.c
+@@ -150,8 +150,8 @@
+     data->native_display.height = vinfo.yres;
+ 
+     SDL_zero(current_mode);
+-    current_mode.w = vinfo.xres;
+-    current_mode.h = vinfo.yres;
++    current_mode.w = SDL_getenv("HISTB_REVC_FULLSCREEN_720") ? 960 : vinfo.xres;
++    current_mode.h = SDL_getenv("HISTB_REVC_FULLSCREEN_720") ? 540 : vinfo.yres;
+     /* The vendor display service owns timing setup; zero means unknown. */
+     current_mode.refresh_rate = 0;
+     if (vinfo.bits_per_pixel == 32 &&
+@@ -232,6 +232,10 @@
+         }
+     }
+     windowdata->egl_surface = SDL_EGL_CreateSurface(_this, (NativeWindowType) &displaydata->native_display);
++    if (SDL_getenv("HISTB_REVC_FULLSCREEN_720")) {
++        window->w = 960;
++        window->h = 540;
++    }
+ 
+     if (windowdata->egl_surface == EGL_NO_SURFACE) {
+         SDL_free(windowdata);

@@ -1,0 +1,9 @@
+/build/
+/out/
+__pycache__/
+*.pyc
+/gamedata/
+/savefiles/
+/saves/
+/cache/
+*.tar.gz

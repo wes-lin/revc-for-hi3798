@@ -1,0 +1,15 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -8,7 +8,11 @@
+ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+ 
+ include(GetGitRevisionDescription)
+-get_git_head_revision(GIT_REFSPEC GIT_SHA1 "ALLOW_LOOKING_ABOVE_CMAKE_SOURCE_DIR")
++if(DEFINED HISTB_SOURCE_REVISION)
++    set(GIT_SHA1 "${HISTB_SOURCE_REVISION}")
++else()
++    get_git_head_revision(GIT_REFSPEC GIT_SHA1)
++endif()
+ message(STATUS "Building ${CMAKE_PROJECT_NAME} GIT SHA1: ${GIT_SHA1}")
+ 
+ 
