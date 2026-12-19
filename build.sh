@@ -17,8 +17,8 @@ source "${SCRIPT_DIR}/scripts/env.sh"
 [[ "${HISTB_TARGET}" == mv200 ]] || { echo "reVC: skipped for ${HISTB_TARGET}"; exit 0; }
 
 REVC_COMMIT=b9f0b23466ab4db76615cc2c761df9013a838184
-REVC_ARCHIVE="${HISTB_WORK_ROOT}/cache/sources/reVC-${REVC_COMMIT}.tar.gz"
-REVC_SHA256=532605f2f203d436f47635ce61b1aa8b93ab8790fa899ebb57a3fee5036acc69
+REVC_ARCHIVE="${HISTB_WORK_ROOT}/cache/sources/re3-${REVC_COMMIT}.tar.gz"
+REVC_SHA256=9ed831bc2942eacf68117df3d6407ca3dc79f2544badf933307b68883824f126
 LIBRW_COMMIT=81c9426cdde73717b04ae4dfc0f6c255f74a3a8a
 LIBRW_ARCHIVE="${HISTB_WORK_ROOT}/cache/sources/librw-${LIBRW_COMMIT}.tar.gz"
 LIBRW_SHA256=a94faf62cdeed5ef62cc39ff9bb290e0201a8892c205373806376ed788975afe
@@ -36,6 +36,18 @@ JOBS="${HISTB_JOBS:-4}"
 DESTINATION=${PORT_DESTDIR:-$HISTB_WORK_ROOT/staging/ports/revc}
 [[ "${1:-}" != --plan ]] || { echo "Build revc using $CC and runtime $HISTB_RUNTIME_PREFIX -> $DESTINATION"; exit 0; }
 python3 "$HISTB_WORKSPACE_ROOT/scripts/fetch.py" "$SCRIPT_DIR/SOURCES.lock" --cache "$HISTB_WORK_ROOT/cache/sources"
+if [[ ! -x "$CMAKE" ]]; then
+  cmake_root=${CMAKE%/bin/cmake}
+  [[ ! -e "$cmake_root" ]] || { echo "Incomplete CMake installation: $cmake_root" >&2; exit 1; }
+  mkdir -p "$HISTB_WORK_ROOT/host-tools"
+  cmake_stage=$(mktemp -d "$HISTB_WORK_ROOT/host-tools/.cmake-XXXXXX")
+  trap 'rm -rf -- "$cmake_stage"' EXIT
+  tar -xzf "$HISTB_WORK_ROOT/cache/sources/cmake-3.20.6-linux-x86_64.tar.gz" -C "$cmake_stage"
+  mv "$cmake_stage/cmake-3.20.6-linux-x86_64" "$cmake_root"
+  rmdir "$cmake_stage"
+  trap - EXIT
+fi
+"$CMAKE" --version | head -n 1
 if python3 "$HISTB_WORKSPACE_ROOT/scripts/port-package.py" current "$DESTINATION" --repo "$SCRIPT_DIR" >/dev/null 2>&1; then
  echo "Reuse verified revc package: $DESTINATION"; exit 0
 fi

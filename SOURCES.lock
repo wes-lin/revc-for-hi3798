@@ -1,5 +1,6 @@
 SDL2-2.0.9.tar.gz|255186dc676ecd0c1dbf10ec8a2cc5d6869b5079d8a38194c2aecdff54b324b1|https://www.libsdl.org/release/SDL2-2.0.9.tar.gz
-reVC-b9f0b23466ab4db76615cc2c761df9013a838184.tar.gz|532605f2f203d436f47635ce61b1aa8b93ab8790fa899ebb57a3fee5036acc69|https://github.com/nosro1/re3/archive/b9f0b23466ab4db76615cc2c761df9013a838184.tar.gz
+re3-b9f0b23466ab4db76615cc2c761df9013a838184.tar.gz|9ed831bc2942eacf68117df3d6407ca3dc79f2544badf933307b68883824f126|https://github.com/nosro1/re3/archive/b9f0b23466ab4db76615cc2c761df9013a838184.tar.gz
 librw-81c9426cdde73717b04ae4dfc0f6c255f74a3a8a.tar.gz|a94faf62cdeed5ef62cc39ff9bb290e0201a8892c205373806376ed788975afe|https://github.com/nosro1/librw/archive/81c9426cdde73717b04ae4dfc0f6c255f74a3a8a.tar.gz
 openal-soft-1.19.1.tar.gz|9f3536ab2bb7781dbafabc6a61e0b34b17edd16bd6c2eaf2ae71bc63078f98c7|https://github.com/kcat/openal-soft/archive/openal-soft-1.19.1.tar.gz
 mpg123-1.31.2.tar.bz2|b17f22905e31f43b6b401dfdf6a71ed11bb7d056f68db449d70b9f9ae839c7de|https://www.mpg123.de/download/mpg123-1.31.2.tar.bz2
+cmake-3.20.6-linux-x86_64.tar.gz|458777097903b0f35a0452266b923f0a2f5b62fe331e636e2dcc4b636b768e36|https://github.com/Kitware/CMake/releases/download/v3.20.6/cmake-3.20.6-linux-x86_64.tar.gz
